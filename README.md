@@ -127,3 +127,4 @@ class (`LP_PULL` / `INSIDER_SELL` / `MIXED`) and the deployer's rug count. For
 rows written before those columns existed:
 `scripts/backfill_label_timings.py --db data/….sqlite`.
 # MemeRPCRadar
+# MemeRPCRadar
