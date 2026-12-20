@@ -1,0 +1,249 @@
+# Dev-Radar master configuration.
+# EVERY weight, half-life, threshold and detector constant lives in this file.
+# Token-specific data (addresses, deployers) belongs in watchlist.toml.
+# Strings may reference environment variables as ${NAME}.
+# The loader rejects unknown keys, so a typo fails loudly.
+
+[chain]
+name = "base"
+chain_id = 8453
+ws_url = "${DEV_RADAR_WS_URL}"
+# Blocks to wait before processing a head. 0 = fastest; ≥1 = reorg-safer.
+confirmations = 0
+# Base's sequencer mempool is private: pending-tx subscriptions are near-empty there.
+mempool_enabled = false
+# true: subscribe newPendingTransactions with full tx objects (geth ≥1.11 style);
+# false: receive hashes and fetch each tx.
+mempool_full_tx = true
+# Uniswap V2 Router02 and WETH on Base. VERIFY before use on another chain.
+router = "0x4752ba5dbc23f44d87826276bf6fd6b1c372ad24"
+quote_token = "0x4200000000000000000000000000000000000006"
+block_time_s = 0.2       # measured on-chain 2026-12-20 (0.200 s/block). Reporting / drift / estimates only:
+                         # every duration below is in seconds.
+# Resilience: optional backup provider, watchdog and failover.
+ws_url_backup = "${DEV_RADAR_WS_URL_BACKUP}"   # empty = no failover
+watchdog_s = 30          # no new head for this long (5 heads/s normally) → reconnect + resubscribe + gap-fill
+failover_after = 3       # failed reconnect cycles before switching to the backup URL
+alert_cooldown_s = 600   # identical alerts (token + content hash) are printed at most once per this
+health_interval_s = 60   # HEALTH heartbeat line period
+snapshot_interval_s = 30 # allowance re-checks + lock refresh ticks
+listener = "events"      # "events": one logs + one newHeads subscription (newHeads = clock + gap detection only)
+                         # "blocks": legacy per-block polling (providers without log subscriptions)
+tx_subscription = "alchemy_minedTransactions"   # insider-sender tx feed for E8 / native links; "" = off
+header_store_interval_s = 10   # persist at most one bare BlockHeader per 10 s (clock rows for replay)
+interest_refresh_s = 5         # re-check the watch set; a change resubscribes + gap-fills new addresses
+release_max_logs = 2000        # held/backfilled logs of a promoted token drain in slices of ≤ this many logs,
+release_step_s = 0.3           # each sized to cost the consumer ≤ 0.3 s, between live events (lag budget)
+
+[amm]
+# UniV2 swap fee in basis points (30 = 0.30 %).
+fee_bps = 30
+
+[linking]
+# Hops from the deployer (via native ETH or direct token transfer) that still count as "deployer-linked".
+max_depth = 2
+receipt_retention_s = 86400   # keep linked wallets' token receipts / gas fundings this long (E3, E8)
+
+[canary]
+enabled = true
+# Our wallet: used to read our position size and to simulate our own sell.
+# Empty = quote-only canary with the watchlist's canary_amount.
+our_wallet = ""
+# "quote"      : getAmountsOut only (detects liquidity drain).
+# "quote+swap" : also eth_call a real sell from our_wallet (detects traps: blacklist,
+#                pause, max-tx). Our wallet must have approved the router once.
+mode = "quote+swap"
+interval_s = 5           # canary cadence; every Swap on a watched pair also fires an immediate reading
+
+# ---------------------------------------------------------------------------
+# Scoring: S(t) = 1 − Π(1 − wᵢ·sᵢ·exp(−Δtᵢ/τᵢ)),  τᵢ = half_life_sᵢ / ln 2
+# ---------------------------------------------------------------------------
+[scoring]
+clear = 0.15     # below this: decay back to TRACKING / CLEAR
+armed = 0.45     # TRACKING → ARMED
+exit_now = 0.75  # ARMED → EXIT_NOW
+# Hysteresis: EXIT_NOW holds until S < armed (→ ARMED); ARMED holds until S < clear (→ TRACKING).
+prune_below = 0.001  # forget evidence whose decayed contribution w·s·decay is below this
+
+[scoring.youth]
+# "First-ever sell" is least trustworthy right after monitoring starts (no history yet).
+# Evidence from these detectors is scaled by 1 − exp(−(t − monitoring_started_at_ts) / tau_s), chain time:
+# 0 at the start, 0.63 after tau_s, ~1 after 3·tau_s.
+detectors = ["E2"]
+tau_s = 86400        # 1 day of chain time (replaces tau_blocks = 43200, which was ≈ 2.4 h at 0.2 s blocks)
+
+# Per-detector sections. `weight`, `half_life_s`, `enabled` feed scoring;
+# every other key is a detector parameter (validated against that detector's Params).
+
+[detectors.E1]   # LP unlock window: a known lock's unlock time is within window_s
+enabled = true
+weight = 0.25
+half_life_s = 86400
+severity = 1.0
+window_s = 86400        # fire when now ≥ unlock_time − 24 h
+min_lp_share = 0.05     # ignore locks holding < 5 % of LP supply
+
+[detectors.E2]   # every linked-wallet sell >= 0.5 % of holdings
+enabled = true
+weight = 0.65
+half_life_s = 7200
+min_frac = 0.005        # below this: ignored
+max_frac = 0.20         # repeat sells above this are E2b's (keep equal to E2b.min_frac)
+first_severity = 1.0    # first-ever sell by the wallet, any size >= min_frac
+min_severity = 0.3      # repeat sells: log-scaled 0.3 at min_frac → 1.0 at max_frac
+depth_discount = 0.8    # strength = severity × depth_discount ** hops_from_deployer
+
+[detectors.E2b]  # mass sell: any single sell > 20 % of a linked wallet's holdings
+enabled = true
+weight = 0.90           # 0.90 × 0.95 = 0.855 alone → EXIT_NOW (the dump is happening)
+half_life_s = 600
+severity = 0.95
+min_frac = 0.20
+
+[detectors.E2c]  # cumulative selling by one linked wallet in a rolling window
+enabled = true
+weight = 0.85
+half_life_s = 1800
+window_s = 21600        # 6 h
+min_cum_frac = 0.20     # fire when sold-in-window / holdings-left exceeds this
+full_cum_frac = 0.40    # severity = min(1, cum / 0.40)
+step_frac = 0.10        # fire again per further 10 % (bounded, no flood)
+min_sells = 2           # a single big sell is E2b's
+
+[detectors.E3]   # distribution: ≥3 fresh linked wallets receive >20 % of supply within 4 h
+enabled = true
+weight = 0.60
+half_life_s = 3600
+window_s = 14400
+min_wallets = 3          # strength = min(1, n / min_wallets) · depth_discount^(mean_hops − 1)
+min_supply_frac = 0.20
+depth_discount = 0.8
+unverified_factor = 0.5  # × strength when token history is incomplete (freshness unproven)
+
+[detectors.E4]   # approve()/permit on LP token by an LP holder
+enabled = true
+# 0.85: a dominant holder (≥ full_lp_share, strength 1) alone → EXIT_NOW; a minor holder → ARMED at most.
+weight = 0.85
+half_life_s = 21600
+min_lp_share = 0.02     # ignore holders with < 2 % of LP supply
+full_lp_share = 0.25    # holders with ≥ 25 % of LP supply give strength 1.0
+unlinked_factor = 0.5   # multiplier when the holder is not deployer-linked
+
+[detectors.E6]   # liquidity leaving: LP out of a locker, LP burned (remove), or pending removeLiquidity
+enabled = true
+weight = 0.95
+half_life_s = 300
+severity = 1.0
+min_lp_share = 0.02     # ignore moves/removals of < 2 % of LP supply
+
+[detectors.E8]   # burst funding: ≥3 never-seen EOAs gas-funded by one insider within window_s
+enabled = true
+weight = 0.35
+half_life_s = 3600
+severity = 0.5
+window_s = 60           # ≥ min_wallets fresh fundings by one insider within 60 s (was 20 blocks = 4 s)
+min_wallets = 3
+
+[detectors.E9]   # canary: simulated exit of OUR position, block over block
+enabled = true
+weight = 0.90
+half_life_s = 900
+min_drop = 0.03    # ignore < 3 % block-over-block drop in exit value
+full_drop = 0.50   # a 50 % drop gives strength 1.0
+
+# ---------------------------------------------------------------------------
+[store]
+path = "data/dev_radar.sqlite"
+retention_days = 90   # rows older than this (by event timestamp) are deleted at most hourly
+
+# ---------------------------------------------------------------------------
+[history]
+# Start-up only: find token/pair creation blocks (eth_getCode bisection, confirmed by the factory's
+# PairCreated log), then backfill watched token + LP Transfer logs newest-first from head back to
+# max(creation, head − tier1_s). The getLogs window is negotiated once per provider and cached.
+enabled = true
+tier1_s = 21600          # tier 1 (start-up): the last 6 h of token + pair logs
+max_log_calls = 1000     # per token; whatever is covered (newest first) is kept, history marked partial
+max_seconds = 90         # per-token time budget (0 = none)
+concurrency = 4          # parallel eth_getLogs requests
+initial_span = 0         # known provider getLogs limit (e.g. 10 on Alchemy free); 0 = negotiate
+lookback_s = 2592000     # 30 days: PairCreated scan bound if bisection is unavailable
+# Tier 2 (background, after the live loop starts): from creation up to where tier 1 stopped,
+# (a) the pair's Transfer/Mint/Burn logs → LP holders the snapshot missed, (b) insiders' outbound
+# token Transfers (topic1 = insider) → links and sells. Own budget; unbroken stretches only.
+# Uses DEV_RADAR_HISTORY_RPC_URLS (HTTP, comma-separated) when set, else the live websocket, paced.
+tier2_enabled = true
+tier2_max_calls = 3000      # per token
+tier2_concurrency = 2
+tier2_min_interval_s = 0.25 # pacing on the shared websocket (ignored for dedicated HTTP providers)
+tier2_max_insiders = 50
+# Event mode: tier 1 runs in the BACKGROUND (start-up and promotions). The token is watched from its
+# snapshot at once; its logs are captured and released after its history is merged (DESIGN.md §11).
+bg_min_interval_s = 0.2   # pacing of background tier-1 calls on the live websocket (0.12 hit Alchemy-free 429s)
+
+[locks]
+refresh_s = 3600        # re-read lockers every hour (chain time)
+min_holder_share = 0.01  # classify LP holders with ≥ 1 % of LP supply
+burn_addresses = ["0x0000000000000000000000000000000000000000", "0x000000000000000000000000000000000000dead"]
+
+# Verified-on-explorer addresses; preflight re-checks the interface on chain before use.
+[[locks.provider]]
+kind = "uncx_v2"       # UNCX Liquidity Locker (Uniswap V2) on Base
+address = "0xc4e637d37113192f4f1f060daebd7758de7f4131"
+
+[[locks.provider]]
+kind = "pinklock_v2"   # PinkSale PinkLock V2 on Base
+address = "0xdd6e31a046b828cbbafb939c2a394629aff8bbdc"
+
+[seen]
+max_entries = 2000000    # E8 never-seen addresses, insert-only, FIFO eviction (~200 MB at cap)
+
+[lifecycle]
+# Watchlist rotation + outcome labels (DESIGN.md §11). Durations in seconds of chain time.
+enabled = true
+max_age_s = 1209600        # retire when the pair is older than 14 d
+lp_retire_drop = 0.60      # retire when LP (quote reserve) is > 60 % below its peak
+dead_volume_s = 86400      # retire when no Swap for 24 h
+rug_lp_drop = 0.70         # label RUGGED: LP fell > 70 % within some rug_window_s
+rug_window_s = 172800      # 48 h
+rug_insider_sold = 0.80    # label RUGGED: insiders sold > 80 % of their position
+check_interval_s = 60
+sample_interval_s = 60
+
+[discovery]
+# New UniV2/WETH pairs from the factory's PairCreated subscription (DESIGN.md §12).
+enabled = true
+factory = ""                 # "" = the router's factory()
+max_candidates = 50          # drop the oldest unpromoted candidate beyond this
+poll_interval_s = 30         # candidate getReserves cadence
+eth_usd_approx = 3300
+usd_threshold = 500          # promote when WETH reserves > usd_threshold / eth_usd_approx (≈ 0.15 WETH) ...
+promotion_window_s = 600     # ... sustained for 10 min of chain time
+watched_cap = 8              # fill free slots only; no early eviction
+symbol_blacklist = []        # e.g. ["WETH", "USDC"]: case-insensitive exact match
+deployer_blacklist = []
+blacklist_rugged_deployers = true   # skip a promotion whose deployer already has a RUGGED label in the store
+gap_max_calls = 300          # recover PairCreated logs missed while resubscribing
+
+[executor]
+# Position protection: on EXIT_NOW, sell our whole balance of that token through the router (DESIGN.md §14).
+# OFF by default. When enabled it runs in DRY-RUN (logs the exact tx) unless `dev-radar live --execute`.
+# The one-time router approval from the position wallet is an operator step, outside the tool.
+enabled = false
+wallet = ""               # "" = canary.our_wallet; the signing key comes from DEV_RADAR_EXECUTOR_KEY (--execute only)
+cooldown_s = 600          # at most one sell per token per 10 min
+slippage_bps = 1500       # amountOutMin = fresh quote − 15 %
+deadline_s = 120
+gas_multiplier = 1.3
+fallback_gas = 500000
+base_fee_multiplier = 2.0
+priority_tip_gwei = 0.01
+max_fee_cap_gwei = 5.0
+reorg_confirm_blocks = 5  # trigger evidence ≥ 5 blocks deep AND its tx still canonical before any sell (E9 exempt)
+reorg_max_wait_s = 30
+receipt_poll_s = 0.5      # after a send: poll the receipt until mined or past the deadline
+receipt_grace_s = 10
+rebroadcast = true        # reverted/expired: one more attempt (fresh quote + gas; expired → same-nonce replacement)
+rpc_url = ""              # "" = the live RPC. Future: an http(s) protect endpoint for sends (DESIGN.md §14)
+value_margin = 2.0        # sell only if fresh quote ≥ gas cost (L2 + L1 fee) × 2; else keep the dust (revival watch)
+revival_poll_s = 30       # kept tokens: quote every 30 s; LOUD alert if it crosses back above the gate. Never buys.

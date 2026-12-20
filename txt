@@ -1,0 +1,59 @@
+I want to build a blockchain analytics tool called "Dev-Radar" — a behavioral
+risk monitor for small-cap tokens (meme coins on EVM chains). 
+
+Purpose: we hold positions in early-stage tokens and want early warning when a
+token's deployer or insiders are preparing to exit, so we can protect our
+positions by exiting first. This is read-only on-chain analysis — no trading
+in v0, just detection and backtesting.
+
+Core concept: large token holders must PREPARE their exit on-chain before
+selling (approving tokens, moving LP, distributing to fresh wallets, small
+test sells). Each preparation step is a public, machine-readable event.
+We turn these events into a risk score per token.
+
+Architecture — Python, asyncio, modular:
+
+1. `listener/` — block and mempool subscribers over websocket JSON-RPC
+   (EVM chain first, configurable;Base or Ethereum L2 default).
+   Normalizes raw chain data into our internal event format.
+
+2. `detectors/` — evidence detectors, each one a pure function
+   (chain state, tx) → Evidence | None:
+   - E1: LP unlock window opening within 24h
+   - E2: first-ever sell by deployer-linked wallet of 0.5–5% of holdings
+   - E3: ≥3 fresh wallets from a common funding ancestor receiving >20% of supply
+   - E4: approve() called on LP tokens by LP holder
+   - E6: LP tokens moved out of locker / liquidity decrease event
+   - E8: burst funding (≥3 fresh EOAs gas-funded by same ancestor)
+   - E9: canary — read-only eth_call simulating a sell from OUR wallet each
+     block; if simulated output drops vs last block, liquidity/trap changed
+   (Detector registry pattern so adding detectors doesn't touch the core.)
+
+3. `scoring/` — per-token risk score S ∈ [0,1], noisy-OR over decayed
+   evidence: S(t) = 1 − Π(1 − wᵢ·sᵢ·exp(−Δt/τᵢ)), with a config file of
+   weights/half-lives. Three thresholds: CLEAR(0.15) / ARMED(0.45) /
+   EXIT_NOW(0.75). State machine per token: TRACKING → ARMED → EXIT_NOW,
+   with decay back to CLEAR on no new evidence.
+
+4. `sim/` — pure AMM math module (UniV2-style constant product):
+   exit proceeds for a position given pool reserves, queue simulation for
+   multiple exits in the same block, price impact of large sells.
+
+5. `store/` — append-only event store (SQLite or parquet) for replay
+   and calibration. Every event, score transition, and canary reading logged.
+
+6. `replay/` — backtest harness: feed recorded event streams, emit
+   score timelines, compare timing vs "ground truth" (LP drop >70% within 48h).
+
+7. `cli.py` — run live (subscriptions + scoring), or `replay <dir>`,
+   printing event feed and score transitions.
+
+Testing: pytest with mocked RPC fixtures — deterministic fake blocks/txs
+covering each detector, a full TRACKING→ARMED→EXIT_NOW lifecycle, and
+evidence decay behavior. No live chain required for CI.
+
+Please start by: (1) asking me any clarifying questions, (2) writing a short
+design doc (DESIGN.md) covering module boundaries and the event schema,
+(3) then scaffolding the repo and implementing listener + detectors E2, E4,
+E9 first (highest value earliest), with tests, before the rest.
+Keep the master math and threshold constants in one config file.

@@ -1,0 +1,25 @@
+# Copy to config/watchlist.toml (git-ignored) and fill in.
+# One [[token]] block per watched token. Addresses are validated at load time:
+# EVM = 0x + 40 hex (any case), Solana = base58, 32-44 chars.
+
+[[token]]
+chain = "base"       # monitored
+symbol = "EXAMPLE"
+token = "0x0000000000000000000000000000000000000001"
+pair = "0x0000000000000000000000000000000000000002"      # UniV2-style pair (also the LP token)
+deployer = "0x0000000000000000000000000000000000000003"
+linked = []          # extra known insider wallets
+lockers = []         # LP locker contracts (never treated as linked)
+# Raw token units to quote if our_wallet holds none (optional).
+# canary_amount = 1000000000000000000000
+
+# Solana entries are parsed and validated, then skipped with a
+# SOLANA_LISTENER_NOT_BUILT warning: there is no Solana listener yet.
+# [[token]]
+# chain = "solana"
+# symbol = "EXAMPLE"
+# mint = "<base58 token mint>"
+# pool = "<base58 pool/pair id>"          # optional (e.g. the DEXScreener pair id)
+# quote_mint = "So11111111111111111111111111111111111111112"   # optional (wSOL)
+# deployer = "<base58 creator wallet>"    # optional until the listener exists
+# linked = []
